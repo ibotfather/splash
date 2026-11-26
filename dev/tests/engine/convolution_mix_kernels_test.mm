@@ -23,8 +23,9 @@
 //   uninstrumented), and against fp64;
 // - the mix of 1, 3 and 4 queries over 1 to 5 states (bf16 stack planes, bf16
 //   or fp32 current rows), plain and through its norms, of 5 rows (a
-//   threadgroup a row and query) and of BLOCK_RESIDUAL_MIX_QUERY_ROWS + 3 (a
-//   threadgroup a row);
+//   threadgroup a row and query, and the _chunks kernels given scratch for
+//   their sums, plain and through the norms) and of BLOCK_RESIDUAL_MIX_QUERY_ROWS + 3 (a threadgroup a
+//   row);
 // - the message gate through its norm, its fused kernels' and its reference
 //   path's, and the paths against each other;
 // - the logit finish's softcap and padding rows.
@@ -832,6 +833,22 @@ void mixTest(MetalBackend &backend, uint32_t stack, uint32_t queries, bool curre
     for (size_t i = 0; i < want.size(); ++i) ok &= closeF32(got[size_t{r} * queries * m.hidden + i], want[i]);
   }
   check(ok, scope);
+  if (rows <= BLOCK_RESIDUAL_MIX_QUERY_ROWS) {
+    // The same call given scratch for its sums: the _chunks kernels, a threadgroup a chunk of a row.
+    const MetalBuffer sums = scratch(backend, ops::BlockResidualMix::sumsBytes(m.hidden, m.rows)),
+                      chunked = scratch(backend, size_t{m.rows} * queries * m.hidden * 4);
+    CommandGraph chunks;
+    ops::BlockResidualMix::addMix(chunks, states, queryBuffer, chunked, shape, m.rows, sums);
+    run(backend, chunks);
+    const auto gotChunks = download<float>(chunked, size_t{m.rows} * queries * m.hidden);
+    bool okChunks = true;
+    for (uint32_t r = 0; r < m.rows; ++r) {
+      const auto want = mixReference(m, r);
+      for (size_t i = 0; i < want.size(); ++i)
+        okChunks &= closeF32(gotChunks[size_t{r} * queries * m.hidden + i], want[i]);
+    }
+    check(okChunks, scope + ", its chunks' sums apart");
+  }
   if (queries > BLOCK_RESIDUAL_MIX_MAXIMUM_NORMS) return;
   std::vector<ops::NormWeights> norms;
   std::vector<MetalBuffer> outputs;
@@ -858,6 +875,29 @@ void mixTest(MetalBackend &backend, uint32_t stack, uint32_t queries, bool curre
     }
   }
   check(okNorm, scope + ", each query through its own norm");
+  if (rows > BLOCK_RESIDUAL_MIX_QUERY_ROWS) return;
+  // The same norms given scratch for the sums: the _chunks kernels, the output's squares from the states' pair dots.
+  std::vector<MetalBuffer> chunked;
+  for (uint32_t q = 0; q < queries; ++q) chunked.push_back(scratch(backend, size_t{m.rows} * m.hidden * 2));
+  CommandGraph chunks;
+  ops::BlockResidualMix::addMixNorm(chunks, states, queryBuffer, norms, chunked, shape, m.rows,
+                                    scratch(backend, ops::BlockResidualMix::sumsBytes(m.hidden, m.rows)));
+  run(backend, chunks);
+  bool okChunks = true;
+  for (uint32_t r = 0; r < m.rows; ++r) {
+    const auto want = mixReference(m, r);
+    for (uint32_t q = 0; q < queries; ++q) {
+      const auto gotRows = download<uint16_t>(chunked[q], size_t{m.rows} * m.hidden);
+      double squares = 0;
+      for (uint32_t d = 0; d < m.hidden; ++d)
+        squares += want[size_t{q} * m.hidden + d] * want[size_t{q} * m.hidden + d];
+      const double inverse = 1 / std::sqrt(squares / m.hidden + 1e-6);
+      for (uint32_t d = 0; d < m.hidden; ++d)
+        okChunks &= closeBf16(f32(gotRows[size_t{r} * m.hidden + d]),
+                              want[size_t{q} * m.hidden + d] * inverse * m.norms[q][d]);
+    }
+  }
+  check(okChunks, scope + ", each query through its own norm on the chunks");
 }
 
 // A call's gates on the same rows (MessageGateInput): x rows of a mix of
@@ -1225,7 +1265,8 @@ int main(int argc, const char *argv[]) {
               mixTest(backend, stack, queries, currentFloat, rows);
         for (const uint32_t rows : {5u, BLOCK_RESIDUAL_MIX_QUERY_ROWS + 3}) mixTest(backend, 0, 1, currentFloat, rows);
       }
-      for (const uint32_t rows : {6u, 13u, ops::MessageGate::kFusedRows, ops::MessageGate::kFusedRows + 1}) {
+      // 1 and 3 rows: the narrow gates (MESSAGE_GATE_NARROW_ROWS); 6 and 13 the decode step's fused ones.
+      for (const uint32_t rows : {1u, 3u, 6u, 13u, ops::MessageGate::kFusedRows, ops::MessageGate::kFusedRows + 1}) {
         gateTest(backend, rows, 1, true);
         gateTest(backend, rows, 3, false);
       }
